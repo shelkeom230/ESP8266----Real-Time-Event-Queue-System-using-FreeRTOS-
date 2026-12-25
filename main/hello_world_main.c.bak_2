@@ -1,0 +1,42 @@
+/* NodeMCU (ESP8266 RTOS SDK) - LED on D1 lights while button on D4 is pressed
+ *
+ * LED    : D1 (GPIO5) -> 220 ohm resistor -> LED anode (long leg), cathode -> GND
+ * Button : D4 (GPIO2) -> one leg, other leg -> GND (internal pull-up, active LOW)
+ *
+ * Note: D4 is a boot pin, so don't hold the button while powering up/resetting.
+ */
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+
+#define LED_PIN     5      /* NodeMCU D1 */
+#define BUTTON_PIN  2      /* NodeMCU D4 */
+
+void app_main(void)
+{
+    gpio_config_t led_conf = {
+        .pin_bit_mask = (1ULL << LED_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&led_conf);
+
+    gpio_config_t btn_conf = {
+        .pin_bit_mask = (1ULL << BUTTON_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&btn_conf);
+
+    while (1) {
+        int level = gpio_get_level(BUTTON_PIN);
+        printf("D4 = %d\n", level);
+        gpio_set_level(LED_PIN, level == 0);
+        vTaskDelay(200 / portTICK_PERIOD_MS);
+    }
+}

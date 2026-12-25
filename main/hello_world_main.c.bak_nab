@@ -1,0 +1,216 @@
+#include <stdio.h>
+#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+
+/* ---------------- Configuration ---------------- */
+#define NUM_SLOTS      3
+#define NUM_BUTTONS    (NUM_SLOTS + 1)   /* index 0 = global "arrived", 1..3 = slot "left" */
+
+#define SCAN_PERIOD_MS 10                /* button scan interval            */
+#define DEBOUNCE_COUNT 3                 /* consecutive samples to accept   */
+
+/* LEDs wired 3.3V -> 220R -> LED -> pin (active-low) */
+#define LED_ON_LEVEL   0
+#define LED_OFF_LEVEL  1
+
+static const char *TAG = "PARKING";
+
+/* Slot LEDs: D0, D1, D2 */
+static const gpio_num_t SLOT_LED_GPIO[NUM_SLOTS] = {16, 5, 4};
+/* FULL LED: D3 */
+#define FULL_LED_GPIO  0
+
+/* Buttons (to GND, internal pull-up): D4 global arrive, D5/D6/D7 slot leave */
+static const gpio_num_t BUTTON_GPIO[NUM_BUTTONS] = {2, 14, 12, 13};
+
+/* ---------------- Types & shared state ---------------- */
+typedef enum {
+    EVT_CAR_ARRIVED,
+    EVT_CAR_LEFT
+} park_event_type_t;
+
+typedef struct {
+    park_event_type_t type;
+    int slot;                            /* used for EVT_CAR_LEFT (0-based) */
+} park_event_t;
+
+static bool slot_occupied[NUM_SLOTS];
+static QueueHandle_t     event_queue;
+static SemaphoreHandle_t lot_mutex;
+
+/* ---------------- Helpers ---------------- */
+static void gpio_setup(void)
+{
+    /* LEDs: outputs */
+    gpio_config_t led_cfg = {0};
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        led_cfg.pin_bit_mask |= (1ULL << SLOT_LED_GPIO[i]);
+    }
+    led_cfg.pin_bit_mask |= (1ULL << FULL_LED_GPIO);
+    led_cfg.mode         = GPIO_MODE_OUTPUT;
+    led_cfg.intr_type    = GPIO_INTR_DISABLE;
+    led_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    led_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_config(&led_cfg);
+
+    /* Start with every slot available and FULL LED off */
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        gpio_set_level(SLOT_LED_GPIO[i], LED_OFF_LEVEL);
+    }
+    gpio_set_level(FULL_LED_GPIO, LED_OFF_LEVEL);
+
+    /* Buttons: inputs with internal pull-up (pressed = low) */
+    gpio_config_t btn_cfg = {0};
+    for (int i = 0; i < NUM_BUTTONS; i++) {
+        btn_cfg.pin_bit_mask |= (1ULL << BUTTON_GPIO[i]);
+    }
+    btn_cfg.mode         = GPIO_MODE_INPUT;
+    btn_cfg.intr_type    = GPIO_INTR_DISABLE;
+    btn_cfg.pull_up_en   = GPIO_PULLUP_ENABLE;
+    btn_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_config(&btn_cfg);
+}
+
+static int occupied_count(void)          /* call with lot_mutex held */
+{
+    int n = 0;
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        if (slot_occupied[i]) n++;
+    }
+    return n;
+}
+
+static void update_leds(void)            /* call with lot_mutex held */
+{
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        gpio_set_level(SLOT_LED_GPIO[i],
+                       slot_occupied[i] ? LED_ON_LEVEL : LED_OFF_LEVEL);
+    }
+    gpio_set_level(FULL_LED_GPIO,
+                   (occupied_count() == NUM_SLOTS) ? LED_ON_LEVEL : LED_OFF_LEVEL);
+}
+
+/* ---------------- Tasks ---------------- */
+
+/* Scans all buttons, debounces each, and posts an event on every new press */
+static void button_task(void *arg)
+{
+    bool    stable_pressed[NUM_BUTTONS] = {false};
+    uint8_t counter[NUM_BUTTONS]        = {0};
+
+    for (;;) {
+        for (int i = 0; i < NUM_BUTTONS; i++) {
+            bool raw_pressed = (gpio_get_level(BUTTON_GPIO[i]) == 0);
+
+            if (raw_pressed == stable_pressed[i]) {
+                counter[i] = 0;                       /* no change pending */
+            } else if (++counter[i] >= DEBOUNCE_COUNT) {
+                stable_pressed[i] = raw_pressed;      /* accepted new state */
+                counter[i] = 0;
+
+                if (raw_pressed) {                    /* act on press only */
+                    park_event_t evt;
+                    if (i == 0) {
+                        evt.type = EVT_CAR_ARRIVED;
+                        evt.slot = -1;
+                    } else {
+                        evt.type = EVT_CAR_LEFT;
+                        evt.slot = i - 1;
+                    }
+                    if (xQueueSend(event_queue, &evt, 0) != pdTRUE) {
+                        ESP_LOGW(TAG, "Event queue full, event dropped");
+                    }
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(SCAN_PERIOD_MS));
+    }
+}
+
+/* Owns the slot table; handles events and drives the LEDs */
+static void parking_task(void *arg)
+{
+    park_event_t evt;
+
+    for (;;) {
+        if (xQueueReceive(event_queue, &evt, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        xSemaphoreTake(lot_mutex, portMAX_DELAY);
+
+        if (evt.type == EVT_CAR_ARRIVED) {
+            int slot = -1;
+            for (int i = 0; i < NUM_SLOTS; i++) {
+                if (!slot_occupied[i]) { slot = i; break; }
+            }
+            if (slot < 0) {
+                ESP_LOGW(TAG, "Car arrived but parking is FULL");
+            } else {
+                slot_occupied[slot] = true;
+                update_leds();
+                ESP_LOGI(TAG, "Car parked in slot %d (%d/%d occupied)",
+                         slot + 1, occupied_count(), NUM_SLOTS);
+                if (occupied_count() == NUM_SLOTS) {
+                    ESP_LOGW(TAG, "Parking is now FULL");
+                }
+            }
+        } else { /* EVT_CAR_LEFT */
+            int slot = evt.slot;
+            if (slot < 0 || slot >= NUM_SLOTS) {
+                ESP_LOGE(TAG, "Invalid slot index %d", slot);
+            } else if (!slot_occupied[slot]) {
+                ESP_LOGW(TAG, "Slot %d button pressed but it is already empty", slot + 1);
+            } else {
+                slot_occupied[slot] = false;
+                update_leds();
+                ESP_LOGI(TAG, "Car left slot %d (%d/%d occupied)",
+                         slot + 1, occupied_count(), NUM_SLOTS);
+            }
+        }
+
+        xSemaphoreGive(lot_mutex);
+    }
+}
+
+/* Periodic status report over UART */
+static void status_task(void *arg)
+{
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+
+        xSemaphoreTake(lot_mutex, portMAX_DELAY);
+        printf("[STATUS] ");
+        for (int i = 0; i < NUM_SLOTS; i++) {
+            printf("S%d:%s ", i + 1, slot_occupied[i] ? "OCC" : "FREE");
+        }
+        printf("| %d/%d occupied%s\n", occupied_count(), NUM_SLOTS,
+               (occupied_count() == NUM_SLOTS) ? " | FULL" : "");
+        xSemaphoreGive(lot_mutex);
+    }
+}
+
+/* ---------------- Entry point ---------------- */
+void app_main(void)
+{
+    gpio_setup();
+
+    event_queue = xQueueCreate(8, sizeof(park_event_t));
+    lot_mutex   = xSemaphoreCreateMutex();
+
+    if (event_queue == NULL || lot_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create queue/mutex");
+        return;
+    }
+
+    xTaskCreate(button_task,  "button",  2048, NULL, 3, NULL);
+    xTaskCreate(parking_task, "parking", 2048, NULL, 4, NULL);
+    xTaskCreate(status_task,  "status",  2048, NULL, 2, NULL);
+
+    ESP_LOGI(TAG, "Parking system started: %d slots, all available", NUM_SLOTS);
+}

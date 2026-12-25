@@ -1,0 +1,304 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_system.h"
+
+// =====================================
+// LED GPIO PINS
+// =====================================
+
+#define LED_RED     GPIO_NUM_16
+#define LED_GREEN   GPIO_NUM_5
+#define LED_BLUE    GPIO_NUM_4
+#define LED_YELLOW  GPIO_NUM_0
+
+// =====================================
+// SWITCH GPIO PINS
+// =====================================
+
+#define BTN_RED     GPIO_NUM_14
+#define BTN_GREEN   GPIO_NUM_12
+#define BTN_BLUE    GPIO_NUM_13
+#define BTN_YELLOW  GPIO_NUM_2
+
+#define MAX_SEQUENCE 50
+
+// LED and button arrays
+static const gpio_num_t leds[4] = {
+    LED_RED, LED_GREEN, LED_BLUE, LED_YELLOW
+};
+
+static const gpio_num_t buttons[4] = {
+    BTN_RED, BTN_GREEN, BTN_BLUE, BTN_YELLOW
+};
+
+// Game variables
+static int sequence[MAX_SEQUENCE];
+static int level;
+static int score;
+
+
+// =====================================
+// INITIALIZE GPIO
+// =====================================
+
+void init_gpio(void)
+{
+    // Configure LEDs as outputs
+    gpio_config_t led_config = {
+        .pin_bit_mask =
+            (1ULL << LED_RED) |
+            (1ULL << LED_GREEN) |
+            (1ULL << LED_BLUE) |
+            (1ULL << LED_YELLOW),
+
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+
+    gpio_config(&led_config);
+
+    // All LEDs initially OFF
+    // Yellow LED on GPIO0 is active LOW
+    for (int i = 0; i < 4; i++)
+    {
+        gpio_set_level(leds[i], (i == 3) ? 1 : 0);
+    }
+
+    // Configure switches as inputs
+    gpio_config_t button_config = {
+        .pin_bit_mask =
+            (1ULL << BTN_RED) |
+            (1ULL << BTN_GREEN) |
+            (1ULL << BTN_BLUE) |
+            (1ULL << BTN_YELLOW),
+
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+
+    gpio_config(&button_config);
+}
+
+
+// =====================================
+// CONTROL LED
+// =====================================
+
+void led_on(int index)
+{
+    if (index == 3)
+        gpio_set_level(leds[index], 0);
+    else
+        gpio_set_level(leds[index], 1);
+}
+
+void led_off(int index)
+{
+    if (index == 3)
+        gpio_set_level(leds[index], 1);
+    else
+        gpio_set_level(leds[index], 0);
+}
+
+
+// =====================================
+// SHOW ONE LED
+// =====================================
+
+void show_led(int index)
+{
+    led_on(index);
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    led_off(index);
+
+    vTaskDelay(pdMS_TO_TICKS(250));
+}
+
+
+// =====================================
+// DISPLAY RANDOM SEQUENCE
+// =====================================
+
+void display_sequence(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    printf("Remember the sequence!\n");
+
+    for (int i = 0; i < level; i++)
+    {
+        show_led(sequence[i]);
+    }
+}
+
+
+// =====================================
+// READ SWITCH INPUT
+// =====================================
+
+int read_button(void)
+{
+    while (1)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            // Button pressed = LOW
+            if (gpio_get_level(buttons[i]) == 0)
+            {
+                // Debouncing delay
+                vTaskDelay(pdMS_TO_TICKS(40));
+
+                if (gpio_get_level(buttons[i]) == 0)
+                {
+                    // Wait until button is released
+                    while (gpio_get_level(buttons[i]) == 0)
+                    {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                    }
+
+                    return i;
+                }
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+
+// =====================================
+// GAME OVER INDICATION
+// =====================================
+
+void game_over(void)
+{
+    printf("\nGAME OVER!\n");
+
+    for (int i = 0; i < 3; i++)
+    {
+        // Turn ON all LEDs
+        for (int j = 0; j < 4; j++)
+        {
+            led_on(j);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(300));
+
+        // Turn OFF all LEDs
+        for (int j = 0; j < 4; j++)
+        {
+            led_off(j);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+}
+
+
+// =====================================
+// MEMORY GAME TASK
+// =====================================
+
+void memory_game_task(void *pvParameters)
+{
+    init_gpio();
+
+    while (1)
+    {
+        level = 1;
+        score = 0;
+
+        printf("\n========================\n");
+        printf(" MEMORY LED GAME STARTED\n");
+        printf("========================\n");
+
+        while (level <= MAX_SEQUENCE)
+        {
+            // Generate random LED number (0 to 3)
+            sequence[level - 1] = esp_random() % 4;
+
+            printf("\nLevel: %d\n", level);
+
+            // Display LED sequence
+            display_sequence();
+
+            bool correct = true;
+
+            printf("Your turn! Press the switches.\n");
+
+            // Read player's sequence
+            for (int i = 0; i < level; i++)
+            {
+                int player_input = read_button();
+
+                printf("Button pressed: %d\n", player_input + 1);
+
+                // Give visual feedback
+                show_led(player_input);
+
+                // Check player's answer
+                if (player_input != sequence[i])
+                {
+                    correct = false;
+                    break;
+                }
+            }
+
+            if (correct)
+            {
+                score++;
+
+                printf("Correct Answer!\n");
+                printf("Current Score: %d\n", score);
+
+                level++;
+
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+            else
+            {
+                printf("Wrong Sequence!\n");
+                printf("Final Score: %d\n", score);
+
+                game_over();
+
+                break;
+            }
+        }
+
+        // Wait before restarting
+        printf("\nRestarting Game...\n");
+
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
+
+// =====================================
+// APPLICATION ENTRY POINT
+// =====================================
+
+void app_main(void)
+{
+    xTaskCreate(
+        memory_game_task,
+        "Memory_Game",
+        4096,
+        NULL,
+        5,
+        NULL
+    );
+}
+
+	

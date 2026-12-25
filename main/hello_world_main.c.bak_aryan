@@ -1,0 +1,235 @@
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "driver/gpio.h"
+#include "esp_err.h"
+
+// LED pins
+#define RED_LED       GPIO_NUM_16   // D0
+#define YELLOW_LED    GPIO_NUM_5    // D1
+#define GREEN_LED     GPIO_NUM_4    // D2
+#define PED_LED       GPIO_NUM_0    // D3
+
+// Push button pins
+#define SWITCH_1      GPIO_NUM_2    // D4
+#define SWITCH_2      GPIO_NUM_14   // D5
+#define SWITCH_3      GPIO_NUM_12   // D6
+#define SWITCH_4      GPIO_NUM_13   // D7
+
+// FreeRTOS Queue
+QueueHandle_t pedestrianQueue;
+
+int pedestrian_request = 0;
+
+// Store all switch pins
+gpio_num_t switches[] = {
+    SWITCH_1,
+    SWITCH_2,
+    SWITCH_3,
+    SWITCH_4
+};
+
+// Initialize GPIO
+void init_gpio(void)
+{
+    // LED configuration
+    gpio_config_t led_config = {
+        .pin_bit_mask = (1ULL << RED_LED) |
+                        (1ULL << YELLOW_LED) |
+                        (1ULL << GREEN_LED) |
+                        (1ULL << PED_LED),
+
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&led_config));
+
+    // Switch configuration
+    gpio_config_t switch_config = {
+        .pin_bit_mask = (1ULL << SWITCH_1) |
+                        (1ULL << SWITCH_2) |
+                        (1ULL << SWITCH_3) |
+                        (1ULL << SWITCH_4),
+
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&switch_config));
+
+    // Initially all LEDs OFF
+    gpio_set_level(RED_LED, 0);
+    gpio_set_level(YELLOW_LED, 0);
+    gpio_set_level(GREEN_LED, 0);
+    gpio_set_level(PED_LED, 0);
+}
+
+// Button monitoring task
+void button_task(void *pvParameters)
+{
+    int previous_state[4] = {1, 1, 1, 1};
+
+    while (1)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            int current_state = gpio_get_level(switches[i]);
+
+            // Detect button press
+            if (current_state == 0 && previous_state[i] == 1)
+            {
+                // Debouncing
+                vTaskDelay(pdMS_TO_TICKS(30));
+
+                if (gpio_get_level(switches[i]) == 0)
+                {
+                    int request = 1;
+
+                    xQueueSend(pedestrianQueue, &request, 0);
+
+                    printf("Switch %d pressed!\n", i + 1);
+                    printf("Pedestrian request received!\n");
+                }
+            }
+
+            previous_state[i] = current_state;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// Check pedestrian requests
+void check_requests(void)
+{
+    int request;
+
+    while (xQueueReceive(pedestrianQueue, &request, 0) == pdTRUE)
+    {
+        pedestrian_request = 1;
+    }
+}
+
+// Wait while checking requests
+void wait_phase(int duration_ms)
+{
+    for (int i = 0; i < duration_ms / 50; i++)
+    {
+        check_requests();
+
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+// Traffic controller task
+void traffic_controller_task(void *pvParameters)
+{
+    while (1)
+    {
+        // STEP 1: GREEN LIGHT
+        gpio_set_level(RED_LED, 0);
+        gpio_set_level(YELLOW_LED, 0);
+        gpio_set_level(GREEN_LED, 1);
+        gpio_set_level(PED_LED, 0);
+
+        printf("\nGREEN: Vehicles can move\n");
+
+        wait_phase(5000);
+
+        // STEP 2: YELLOW LIGHT
+        gpio_set_level(GREEN_LED, 0);
+        gpio_set_level(YELLOW_LED, 1);
+
+        printf("YELLOW: Prepare to stop\n");
+
+        wait_phase(2000);
+
+        // STEP 3: RED LIGHT
+        gpio_set_level(YELLOW_LED, 0);
+        gpio_set_level(RED_LED, 1);
+
+        printf("RED: Vehicles must stop\n");
+
+        wait_phase(5000);
+
+        // STEP 4: PEDESTRIAN CROSSING
+        if (pedestrian_request == 1)
+        {
+            printf("\nPEDESTRIAN CROSSING ACTIVE\n");
+
+            // Red remains ON
+            // Pedestrian LED blinks
+
+            for (int i = 0; i < 5; i++)
+            {
+                gpio_set_level(PED_LED, 1);
+
+                vTaskDelay(pdMS_TO_TICKS(500));
+
+                gpio_set_level(PED_LED, 0);
+
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+
+            printf("Pedestrian crossing completed!\n");
+
+            pedestrian_request = 0;
+        }
+
+        // Next cycle starts with GREEN
+    }
+}
+
+// Main application
+void app_main(void)
+{
+    printf("\nSMART TRAFFIC SIGNAL CONTROLLER\n");
+
+    // Initialize GPIO
+    init_gpio();
+
+    // Create pedestrian request queue
+    pedestrianQueue = xQueueCreate(10, sizeof(int));
+
+    if (pedestrianQueue == NULL)
+    {
+        printf("Queue creation failed!\n");
+        return;
+    }
+
+    // Create button monitoring task
+    if (xTaskCreate(
+            button_task,
+            "ButtonTask",
+            2048,
+            NULL,
+            2,
+            NULL) != pdPASS)
+    {
+        printf("Button task creation failed!\n");
+        vQueueDelete(pedestrianQueue);
+        return;
+    }
+
+    // Create traffic controller task
+    if (xTaskCreate(
+            traffic_controller_task,
+            "TrafficTask",
+            2048,
+            NULL,
+            3,
+            NULL) != pdPASS)
+    {
+        printf("Traffic task creation failed!\n");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    printf("Traffic Signal System Started!\n");
+}
